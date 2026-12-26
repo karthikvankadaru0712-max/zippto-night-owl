@@ -17,29 +17,44 @@ st.set_page_config(
 )
 
 # ------------------------------------------------------------------
-# 1. Load Data
+# 1. Memory-Optimized Shared Data Loader (~15 MB RAM vs ~250 MB+)
 # ------------------------------------------------------------------
-@st.cache_data
+@st.cache_resource
 def load_all_data():
-    df = pd.read_parquet("orders_clean.parquet")
-    df["created_ist"] = pd.to_datetime(df["created_ist"])
-    if "since_launch" not in df.columns:
-        df["since_launch"] = df["created_ist"] >= pd.Timestamp("2026-09-28")
+    needed_cols = [
+        "customer_id", "store_id", "city_clean", "created_ist",
+        "week", "hour", "band", "is_night", "gmv", "refund_amt",
+        "net_gmv", "net_rev", "rider_cost", "pack_cost", "margin_pre",
+        "on_time", "experiment_group",
+    ]
+    df = pd.read_parquet("orders_clean.parquet", columns=needed_cols)
+    ts = pd.to_datetime(df["created_ist"])
+    df["since_launch"] = ts >= pd.Timestamp("2026-09-28")
+    n_launch_nights = int(ts[df["since_launch"]].dt.date.nunique())
+    df.drop(columns=["created_ist"], inplace=True)
+
+    # Downcast numeric & categorical columns to minimize RAM
+    for col in ["gmv", "refund_amt", "net_gmv", "net_rev", "rider_cost", "pack_cost", "margin_pre"]:
+        df[col] = df[col].astype("float32")
+    df["week"] = df["week"].astype("int8")
+    df["hour"] = df["hour"].astype("int8")
+    df["exp_week"] = (df["week"] - 8).astype("int8")
+    for col in ["city_clean", "band", "experiment_group", "store_id"]:
+        df[col] = df[col].astype("category")
 
     stores = pd.read_csv("stores.csv")
     with open("cost_sheet.json", "r") as f:
         cost_sheet = json.load(f)
-    rider_costs = pd.read_csv("cost_rider_by_hour.csv")
-    assignments = pd.read_csv("assignments.csv")
-    return df, stores, cost_sheet, rider_costs, assignments
+    assignments = pd.read_csv("assignments.csv", usecols=["customer_id", "experiment_group"])
+    return df, stores, cost_sheet, assignments, n_launch_nights
 
 
-df, stores, cost_sheet, rider_costs, assignments = load_all_data()
+df, stores, cost_sheet, assignments, N_LAUNCH_NIGHTS = load_all_data()
 
 STORE_COST_PER_NIGHT = float(cost_sheet["night_store_cost_per_store_per_night_inr"])
 GROSS_MARGIN_RATE = float(cost_sheet["gross_margin_on_goods"])
-ALL_CITIES = sorted(df["city_clean"].unique().tolist())
-ALL_BANDS = sorted(df["band"].unique().tolist())
+ALL_CITIES = sorted(df["city_clean"].cat.categories.tolist())
+ALL_BANDS = sorted(df["band"].cat.categories.tolist())
 ALL_GROUPS = ["free_delivery", "control"]
 MIN_WK, MAX_WK = int(df["week"].min()), int(df["week"].max())
 
@@ -51,7 +66,7 @@ PRESETS = [
 ]
 
 # ------------------------------------------------------------------
-# 2. Session State & Callbacks (Instant Theme Toggle + Clean Presets)
+# 2. Session State & Callbacks
 # ------------------------------------------------------------------
 if "theme" not in st.session_state:
     st.session_state.theme = "dark"
@@ -109,19 +124,8 @@ with st.sidebar:
     st.markdown("### 🦉 Zippto Controls")
     st.caption("Pick a quick view or customize filters below.")
 
-    st.selectbox(
-        "Quick View",
-        PRESETS,
-        key="preset",
-        on_change=apply_preset,
-    )
-
-    st.radio(
-        "Time Window",
-        ["Since launch (Weeks 9–16)", "All 16 weeks (Pre + Post)"],
-        key="period",
-    )
-
+    st.selectbox("Quick View", PRESETS, key="preset", on_change=apply_preset)
+    st.radio("Time Window", ["Since launch (Weeks 9–16)", "All 16 weeks (Pre + Post)"], key="period")
     st.multiselect("Cities", ALL_CITIES, key="sel_cities")
 
     with st.expander("⚙️ Advanced Filters", expanded=False):
@@ -149,7 +153,6 @@ with st.sidebar:
     st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
     st.button("↺ Reset All Filters", on_click=reset_filters, use_container_width=True)
 
-# Read active filter values
 period = st.session_state.period
 sel_cities = st.session_state.sel_cities
 sel_bands = st.session_state.sel_bands
@@ -170,7 +173,6 @@ with top_right:
     toggle_tip = "Switch to Light Mode" if st.session_state.theme == "dark" else "Switch to Dark Mode"
     st.button(toggle_icon, on_click=toggle_theme, help=toggle_tip, use_container_width=True)
 
-# Hero Banner
 st.markdown(
     """
     <div class="hero-banner">
@@ -182,7 +184,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Executive Verdict Box
 st.markdown(
     """
     <div class="verdict-box">
@@ -212,16 +213,17 @@ def compute_fixed_store_cost(cities, wk_range, bands, groups, method):
     if len(groups) == 1:
         grp = groups[0]
         if method.startswith("Share of Night Orders"):
-            base_night = df[
-                (df["since_launch"])
-                & (df["is_night"])
-                & (df["city_clean"].isin(cities))
-                & (df["week"].between(wk_range[0], wk_range[1]))
-            ]
-            grp_night = base_night[base_night["experiment_group"] == grp]
-            share = len(grp_night) / len(base_night) if len(base_night) > 0 else 0.0
+            bn_mask = (
+                df["since_launch"]
+                & df["is_night"]
+                & df["city_clean"].isin(cities)
+                & df["week"].between(wk_range[0], wk_range[1])
+            )
+            total_bn = int(bn_mask.sum())
+            grp_bn = int((bn_mask & (df["experiment_group"] == grp)).sum())
+            share = grp_bn / total_bn if total_bn > 0 else 0.0
         else:
-            share = (assignments["experiment_group"] == grp).mean()
+            share = float((assignments["experiment_group"] == grp).mean())
         return full_pool * share, n_stores * n_nights, n_stores, n_nights, share
 
     return full_pool, n_stores * n_nights, n_stores, n_nights, 1.0
@@ -236,7 +238,7 @@ mask = (
 if period.startswith("Since"):
     mask &= df["since_launch"]
 
-f = df[mask].copy()
+f = df[mask]
 
 if f.empty:
     st.warning("No orders match your current filter selection. Click **↺ Reset All Filters** in the sidebar.")
@@ -258,10 +260,9 @@ if len(sel_groups) == 1:
         f"Variable margin (₹{var_margin_per_order:,.2f}/order) is exact."
     )
 
-# Top KPI Row
 k1, k2, k3, k4, k5, k6 = st.columns(6)
 render_kpi(k1, "Delivered Orders", f"{len(f):,}", "Cleaned, real orders")
-render_kpi(k2, "Avg Order Value", f"₹{f['gmv'].mean():,.2f}", f"GMV: ₹{f['gmv'].sum()/1e7:.2f} Cr")
+render_kpi(k2, "Avg Order Value", f"₹{float(f['gmv'].mean()):,.2f}", f"GMV: ₹{float(f['gmv'].sum())/1e7:.2f} Cr")
 render_kpi(
     k3,
     "Variable Margin / Order",
@@ -282,7 +283,7 @@ render_kpi(k6, "On-Time Delivery", f"{on_time_pct:.1f}%", "Delivered within prom
 st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
 
 # ------------------------------------------------------------------
-# 6. Six-Tab Layout (Core + Bonus Lab)
+# 6. Six-Tab Layout
 # ------------------------------------------------------------------
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
     [
@@ -295,18 +296,19 @@ tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
     ]
 )
 
+sl = df[df["since_launch"]]
+sl_night = sl[sl["is_night"]]
+sl_day = sl[~sl["is_night"]]
+
 # ==================== TAB 1: EXECUTIVE OVERVIEW ====================
 with tab1:
     st.subheader("Night vs. Day at a Glance (Since Launch)")
-    sl = df[df["since_launch"]].copy()
-    sl_night = sl[sl["is_night"]]
-    sl_day = sl[~sl["is_night"]]
-    full_night_store_cost = 16 * 56 * STORE_COST_PER_NIGHT
+    full_night_store_cost = 16 * N_LAUNCH_NIGHTS * STORE_COST_PER_NIGHT
 
-    night_cm_bench = (sl_night["margin_pre"].sum() - full_night_store_cost) / len(sl_night)
-    day_cm_bench = sl_day["margin_pre"].mean()
-    night_ref_rate = -sl_night["refund_amt"].sum() / sl_night["gmv"].sum() * 100
-    day_ref_rate = -sl_day["refund_amt"].sum() / sl_day["gmv"].sum() * 100
+    night_cm_bench = (float(sl_night["margin_pre"].sum()) - full_night_store_cost) / len(sl_night)
+    day_cm_bench = float(sl_day["margin_pre"].mean())
+    night_ref_rate = -float(sl_night["refund_amt"].sum()) / float(sl_night["gmv"].sum()) * 100
+    day_ref_rate = -float(sl_day["refund_amt"].sum()) / float(sl_day["gmv"].sum()) * 100
 
     c_left, c_right = st.columns([1.15, 1])
     with c_left:
@@ -324,17 +326,17 @@ with tab1:
                 "🌙 Night (12–4 AM)": [
                     f"{len(sl_night):,}",
                     f"{len(sl_night)/len(sl)*100:.2f}%",
-                    f"₹{sl_night['gmv'].mean():,.2f}",
-                    f"{sl_night['on_time'].mean()*100:.2f}%",
+                    f"₹{float(sl_night['gmv'].mean()):,.2f}",
+                    f"{float(sl_night['on_time'].mean())*100:.2f}%",
                     f"{night_ref_rate:.2f}%",
-                    f"+₹{sl_night['margin_pre'].mean():,.2f}",
+                    f"+₹{float(sl_night['margin_pre'].mean()):,.2f}",
                     f"₹{night_cm_bench:,.2f}",
                 ],
                 "☀️ Day (6 AM–12 AM)": [
                     f"{len(sl_day):,}",
                     f"{len(sl_day)/len(sl)*100:.2f}%",
-                    f"₹{sl_day['gmv'].mean():,.2f}",
-                    f"{sl_day['on_time'].mean()*100:.2f}%",
+                    f"₹{float(sl_day['gmv'].mean()):,.2f}",
+                    f"{float(sl_day['on_time'].mean())*100:.2f}%",
                     f"{day_ref_rate:.2f}%",
                     f"+₹{day_cm_bench:,.2f}",
                     f"+₹{day_cm_bench:,.2f}",
@@ -379,9 +381,9 @@ with tab1:
     for idx, cname in enumerate(["Bengaluru", "Mumbai", "Gurugram", "Hyderabad"]):
         cn = sl_night[sl_night["city_clean"] == cname]
         c_stores = int(stores[(stores["city"] == cname) & (stores["night_enabled"])].shape[0])
-        c_fixed = c_stores * 56 * STORE_COST_PER_NIGHT
-        c_cm = (cn["margin_pre"].sum() - c_fixed) / len(cn)
-        c_opsn = len(cn) / (c_stores * 56)
+        c_fixed = c_stores * N_LAUNCH_NIGHTS * STORE_COST_PER_NIGHT
+        c_cm = (float(cn["margin_pre"].sum()) - c_fixed) / len(cn)
+        c_opsn = len(cn) / (c_stores * N_LAUNCH_NIGHTS)
 
         if c_cm >= -5:
             badge_cls, action, val_color = "pill-green", "Keep & Optimize", t["warning"]
@@ -411,7 +413,7 @@ with tab1:
 with tab2:
     st.subheader("Where Does Every Rupee Go? (Unit Economics Waterfall)")
 
-    sl_ue = df[df["since_launch"] & df["city_clean"].isin(sel_cities) & df["week"].between(max(9, sel_weeks[0]), sel_weeks[1])]
+    sl_ue = sl[sl["city_clean"].isin(sel_cities) & sl["week"].between(max(9, sel_weeks[0]), sel_weeks[1])]
     ue_night = sl_ue[sl_ue["is_night"]]
     ue_day = sl_ue[~sl_ue["is_night"]]
 
@@ -423,10 +425,10 @@ with tab2:
     wf_mode = st.radio("Select Waterfall View:", ["🌙 Night Order Breakdown", "☀️ Day Order Breakdown"], horizontal=True)
 
     if wf_mode.startswith("🌙") and len(ue_night) > 0:
-        net_rev = ue_night["net_rev"].mean()
-        rider_c = ue_night["rider_cost"].mean()
-        pack_c = ue_night["pack_cost"].mean()
-        var_m = ue_night["margin_pre"].mean()
+        net_rev = float(ue_night["net_rev"].mean())
+        rider_c = float(ue_night["rider_cost"].mean())
+        pack_c = float(ue_night["pack_cost"].mean())
+        var_m = float(ue_night["margin_pre"].mean())
         store_c_ord = ue_fixed_total / len(ue_night)
         final_cm = var_m - store_c_ord
 
@@ -459,10 +461,10 @@ with tab2:
         )
         st.plotly_chart(style_fig(fig_wf, t, "Night Order Profit & Loss Waterfall (₹ per Order)", height=410), use_container_width=True)
     elif len(ue_day) > 0:
-        net_rev = ue_day["net_rev"].mean()
-        rider_c = ue_day["rider_cost"].mean()
-        pack_c = ue_day["pack_cost"].mean()
-        final_cm = ue_day["margin_pre"].mean()
+        net_rev = float(ue_day["net_rev"].mean())
+        rider_c = float(ue_day["rider_cost"].mean())
+        pack_c = float(ue_day["pack_cost"].mean())
+        final_cm = float(ue_day["margin_pre"].mean())
 
         fig_wf = go.Figure(
             go.Waterfall(
@@ -531,7 +533,7 @@ with tab2:
         st.plotly_chart(style_fig(fig_sc, t, "Scenario Comparison: Night Contribution Margin (₹/Order)", height=340), use_container_width=True)
 
     if len(ue_night) > 0:
-        ref_val_per_ord = -ue_night["refund_amt"].sum() / len(ue_night)
+        ref_val_per_ord = -float(ue_night["refund_amt"].sum()) / len(ue_night)
         official_cm = base_var_margin - (ue_fixed_total / len(ue_night))
         cm_rev_gm = official_cm - (GROSS_MARGIN_RATE * ref_val_per_ord)
         cm_full_ref = official_cm - ref_val_per_ord
@@ -551,25 +553,22 @@ with tab3:
         "(2) the boost was a <strong>short-lived novelty effect</strong> — starting at +36.6% in Week 1 and fading to ~0% by Week 8, while losing <strong>₹12.48 per user</strong>.",
     )
 
-    sl_n = df[df["since_launch"] & df["is_night"]].copy()
-    sl_n["exp_week"] = sl_n["week"] - 8
+    user_orders = sl_night.groupby("customer_id").size()
+    user_margin = sl_night.groupby("customer_id")["margin_pre"].sum()
 
-    user_orders = sl_n.groupby("customer_id").size()
-    user_margin = sl_n.groupby("customer_id")["margin_pre"].sum()
-
-    exp_u = assignments[["customer_id", "experiment_group"]].copy()
+    exp_u = assignments.copy()
     exp_u["night_orders"] = exp_u["customer_id"].map(user_orders).fillna(0.0)
-    exp_u["converted"] = (exp_u["night_orders"] > 0).astype(float)
+    exp_u["converted"] = (exp_u["night_orders"] > 0).astype("float32")
     exp_u["night_margin"] = exp_u["customer_id"].map(user_margin).fillna(0.0)
 
     ctrl = exp_u[exp_u["experiment_group"] == "control"]
     trt = exp_u[exp_u["experiment_group"] == "free_delivery"]
 
-    ord_c, ord_t = ctrl["night_orders"].mean(), trt["night_orders"].mean()
+    ord_c, ord_t = float(ctrl["night_orders"].mean()), float(trt["night_orders"].mean())
     lift_pct = (ord_t / ord_c - 1) * 100
-    conv_c, conv_t = ctrl["converted"].mean() * 100, trt["converted"].mean() * 100
+    conv_c, conv_t = float(ctrl["converted"].mean()) * 100, float(trt["converted"].mean()) * 100
     p_conv = stats.ttest_ind(trt["converted"], ctrl["converted"], equal_var=False).pvalue
-    m_c, m_t = ctrl["night_margin"].mean(), trt["night_margin"].mean()
+    m_c, m_t = float(ctrl["night_margin"].mean()), float(trt["night_margin"].mean())
     m_diff = m_t - m_c
 
     e1, e2, e3, e4 = st.columns(4)
@@ -581,7 +580,7 @@ with tab3:
     wk_rows = []
     n_c, n_t = len(ctrl), len(trt)
     for w in range(1, 9):
-        w_cnt = sl_n[sl_n["exp_week"] == w].groupby("customer_id").size()
+        w_cnt = sl_night[sl_night["exp_week"] == w].groupby("customer_id").size()
         vc = ctrl["customer_id"].map(w_cnt).fillna(0.0).values
         vt = trt["customer_id"].map(w_cnt).fillna(0.0).values
         mc, mt = vc.mean(), vt.mean()
@@ -644,24 +643,25 @@ with tab3:
 # ==================== TAB 4: CITY & STORE DRILL-DOWN ====================
 with tab4:
     st.subheader("Interactive City & Store Drill-Down")
-    pick_city = st.selectbox("Select a City to Inspect Stores & Hourly Demand:", sorted(f["city_clean"].unique()))
+    avail_cities = sorted(f["city_clean"].unique().tolist())
+    pick_city = st.selectbox("Select a City to Inspect Stores & Hourly Demand:", avail_cities)
     sub_c = f[f["city_clean"] == pick_city]
 
     dc1, dc2 = st.columns([1.2, 1])
     with dc1:
         store_tbl = (
-            sub_c.groupby("store_id")
+            sub_c.groupby("store_id", observed=True)
             .agg(
-                Orders=("order_id", "size"),
+                Orders=("gmv", "size"),
                 GMV=("gmv", "sum"),
                 AOV=("gmv", "mean"),
                 Var_Margin=("margin_pre", "mean"),
-                On_Time_Pct=("on_time", lambda s: s.mean() * 100),
+                On_Time_Pct=("on_time", lambda s: float(s.mean()) * 100),
             )
             .reset_index()
-            .merge(stores[["store_id", "night_enabled"]], on="store_id", how="left")
-            .sort_values("Orders", ascending=False)
         )
+        store_tbl["store_id"] = store_tbl["store_id"].astype(str)
+        store_tbl = store_tbl.merge(stores[["store_id", "night_enabled"]], on="store_id", how="left").sort_values("Orders", ascending=False)
         store_tbl.columns = ["Store ID", "Orders", "Total GMV (₹)", "AOV (₹)", "Var. Margin (₹)", "On-Time %", "Night Store?"]
         st.dataframe(
             store_tbl.style.format(
@@ -689,20 +689,16 @@ with tab5:
     st.subheader("Automated Audit & Notebook Reconciliation")
     st.caption("Live checks computed directly from the underlying files to confirm 100% alignment with the analysis report.")
 
-    sl_all = df[df["since_launch"]]
-    sl_n_all = sl_all[sl_all["is_night"]]
-    sl_d_all = sl_all[~sl_all["is_night"]]
     n_en_stores = int(stores["night_enabled"].sum())
-    n_launch_nights = int(sl_all["created_ist"].dt.date.nunique())
-    recomp_night_cm = round((sl_n_all["margin_pre"].sum() - n_en_stores * n_launch_nights * STORE_COST_PER_NIGHT) / len(sl_n_all), 2)
-    recomp_day_cm = round(sl_d_all["margin_pre"].mean(), 2)
+    recomp_night_cm = round((float(sl_night["margin_pre"].sum()) - n_en_stores * N_LAUNCH_NIGHTS * STORE_COST_PER_NIGHT) / len(sl_night), 2)
+    recomp_day_cm = round(float(sl_day["margin_pre"].mean()), 2)
 
     checks = pd.DataFrame(
         [
             ("Total Clean Delivered Orders (16 Weeks)", f"{len(df):,}", "316,981", "PASS" if len(df) == 316981 else "CHECK"),
-            ("Delivered Orders Since Launch", f"{len(sl_all):,}", "173,726", "PASS" if len(sl_all) == 173726 else "CHECK"),
-            ("Night Orders Since Launch", f"{len(sl_n_all):,}", "29,343", "PASS" if len(sl_n_all) == 29343 else "CHECK"),
-            ("Night-Enabled Stores × Launch Nights", f"{n_en_stores} × {n_launch_nights} = {n_en_stores*n_launch_nights}", "16 × 56 = 896", "PASS" if (n_en_stores == 16 and n_launch_nights == 56) else "CHECK"),
+            ("Delivered Orders Since Launch", f"{len(sl):,}", "173,726", "PASS" if len(sl) == 173726 else "CHECK"),
+            ("Night Orders Since Launch", f"{len(sl_night):,}", "29,343", "PASS" if len(sl_night) == 29343 else "CHECK"),
+            ("Night-Enabled Stores × Launch Nights", f"{n_en_stores} × {N_LAUNCH_NIGHTS} = {n_en_stores*N_LAUNCH_NIGHTS}", "16 × 56 = 896", "PASS" if (n_en_stores == 16 and N_LAUNCH_NIGHTS == 56) else "CHECK"),
             ("Overall Night Contribution Margin / Order", f"₹{recomp_night_cm:.2f}", "₹-21.52", "PASS" if abs(recomp_night_cm - (-21.52)) < 0.02 else "CHECK"),
             ("Overall Day Contribution Margin / Order", f"₹{recomp_day_cm:.2f}", "₹97.17", "PASS" if abs(recomp_day_cm - 97.17) < 0.02 else "CHECK"),
             ("Experiment Assigned Users (Zero-Order Included)", f"{len(assignments):,}", "42,000", "PASS" if len(assignments) == 42000 else "CHECK"),
