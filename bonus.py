@@ -3,18 +3,16 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-from scipy import stats
 
 from ui import render_insight, render_kpi, style_fig
 
 
-def _answer_data_question(query: str, df: pd.DataFrame, stores: pd.DataFrame, assignments: pd.DataFrame, store_cost: float) -> str:
+def _answer_data_question(query: str, agg: pd.DataFrame, stores: pd.DataFrame, exp_data: dict, halo_data: dict, store_cost: float) -> str:
     q = query.lower().strip()
-    sl = df[df["since_launch"]]
+    sl = agg[agg["since_launch"]]
     sl_n = sl[sl["is_night"]]
     sl_d = sl[~sl["is_night"]]
 
-    # Check if user asked about a specific city
     cities_mentioned = [c for c in ["bengaluru", "mumbai", "gurugram", "hyderabad"] if c in q or (c == "bengaluru" and "bangalore" in q)]
     if cities_mentioned:
         lines = []
@@ -22,14 +20,16 @@ def _answer_data_question(query: str, df: pd.DataFrame, stores: pd.DataFrame, as
             cname = c_low.capitalize()
             cn = sl_n[sl_n["city_clean"] == cname]
             cd = sl_d[sl_d["city_clean"] == cname]
+            cn_ord = int(cn["orders"].sum())
+            cd_ord = int(cd["orders"].sum())
             c_stores = int(stores[(stores["city"] == cname) & (stores["night_enabled"])].shape[0])
             c_fixed = c_stores * 56 * store_cost
-            c_cm = (cn["margin_pre"].sum() - c_fixed) / len(cn)
-            opsn = len(cn) / (c_stores * 56)
+            c_cm = (cn["margin_pre"].sum() - c_fixed) / cn_ord
+            opsn = cn_ord / (c_stores * 56)
             net_gmv = sl[sl["city_clean"] == cname]["net_gmv"].sum()
             lines.append(
-                f"**{cname} (Since Launch):** {len(cn):,} night orders ({opsn:.1f}/store-night vs. 47.2 break-even), "
-                f"Night CM **₹{c_cm:,.2f}/order**, Day CM **+₹{cd['margin_pre'].mean():,.2f}/order**, "
+                f"**{cname} (Since Launch):** {cn_ord:,} night orders ({opsn:.1f}/store-night vs. 47.2 break-even), "
+                f"Night CM **₹{c_cm:,.2f}/order**, Day CM **+₹{cd['margin_pre'].sum()/cd_ord:,.2f}/order**, "
                 f"Net GMV **₹{net_gmv/1e7:.2f} Cr**."
             )
         return "\n\n".join(lines)
@@ -38,43 +38,38 @@ def _answer_data_question(query: str, df: pd.DataFrame, stores: pd.DataFrame, as
         rows = []
         for cname in ["Hyderabad", "Gurugram", "Mumbai", "Bengaluru"]:
             cn = sl_n[sl_n["city_clean"] == cname]
+            cn_ord = int(cn["orders"].sum())
             c_fixed = int(stores[(stores["city"] == cname) & (stores["night_enabled"])].shape[0]) * 56 * store_cost
-            c_cm = (cn["margin_pre"].sum() - c_fixed) / len(cn)
-            rows.append(f"• **{cname}:** ₹{c_cm:,.2f}/order ({len(cn):,} night orders)")
+            c_cm = (cn["margin_pre"].sum() - c_fixed) / cn_ord
+            rows.append(f"• **{cname}:** ₹{c_cm:,.2f}/order ({cn_ord:,} night orders)")
         return "**Night Contribution Margin by City (Worst to Best):**\n" + "\n".join(rows) + "\n\n**Recommendation:** Pause Hyderabad & Gurugram; keep Bengaluru & Mumbai under a 4-week review."
 
     if any(w in q for w in ["break", "breakeven", "target", "profit", "profitable", "store"]):
-        var_m = sl_n["margin_pre"].mean()
+        n_ord = int(sl_n["orders"].sum())
+        var_m = sl_n["margin_pre"].sum() / n_ord
         be = store_cost / var_m
-        actual = len(sl_n) / (16 * 56)
+        actual = n_ord / (16 * 56)
         return (
             f"At today's variable margin of **+₹{var_m:.2f}/night order** and fixed rent of **₹{store_cost:,.0f}/store-night**, "
             f"a night store needs **{be:.1f} orders/store-night** to break even. Current average is **{actual:.1f} orders/store-night** (~31% short)."
         )
 
     if any(w in q for w in ["experiment", "free", "delivery", "a/b", "ab ", "habit", "novelty", "lift"]):
-        u_ord = sl_n.groupby("customer_id").size()
-        u_mar = sl_n.groupby("customer_id")["margin_pre"].sum()
-        eu = assignments[["customer_id", "experiment_group"]].copy()
-        eu["ord"] = eu["customer_id"].map(u_ord).fillna(0.0)
-        eu["mar"] = eu["customer_id"].map(u_mar).fillna(0.0)
-        c_o = eu[eu["experiment_group"] == "control"]["ord"].mean()
-        t_o = eu[eu["experiment_group"] == "free_delivery"]["ord"].mean()
-        c_m = eu[eu["experiment_group"] == "control"]["mar"].mean()
-        t_m = eu[eu["experiment_group"] == "free_delivery"]["mar"].mean()
         return (
-            f"**Free Delivery Experiment (42,000 users):** Night orders/user rose **+{(t_o/c_o - 1)*100:.2f}%** ({c_o:.4f} → {t_o:.4f}), "
-            f"but conversion stayed flat (~21.2% vs 21.5%, p=0.38) and the lift faded from **+36.6% in Week 1 to ~0% by Week 8**. "
-            f"Net margin impact: **₹{t_m - c_m:,.2f} per assigned user**."
+            f"**Free Delivery Experiment (42,000 users):** Night orders/user rose **+{exp_data['lift_pct']:.2f}%** "
+            f"({exp_data['ord_c']:.4f} → {exp_data['ord_t']:.4f}), but conversion stayed flat "
+            f"(~{exp_data['conv_c']:.1f}% vs {exp_data['conv_t']:.1f}%, p={exp_data['p_conv']:.2f}) and the lift faded from "
+            f"**+36.6% in Week 1 to ~0% by Week 8**. Net margin impact: **₹{exp_data['m_diff']:,.2f} per assigned user**."
         )
 
     if any(w in q for w in ["refund", "aov", "basket", "on-time", "ontime", "speed", "fast"]):
+        n_ord, d_ord = int(sl_n["orders"].sum()), int(sl_d["orders"].sum())
         n_ref = -sl_n["refund_amt"].sum() / sl_n["gmv"].sum() * 100
         d_ref = -sl_d["refund_amt"].sum() / sl_d["gmv"].sum() * 100
         return (
             f"**Night vs. Day Operational Metrics (Since Launch):**\n"
-            f"• **AOV:** Night ₹{sl_n['gmv'].mean():,.2f} vs. Day ₹{sl_d['gmv'].mean():,.2f}\n"
-            f"• **On-Time %:** Night {sl_n['on_time'].mean()*100:.2f}% vs. Day {sl_d['on_time'].mean()*100:.2f}%\n"
+            f"• **AOV:** Night ₹{sl_n['gmv'].sum()/n_ord:,.2f} vs. Day ₹{sl_d['gmv'].sum()/d_ord:,.2f}\n"
+            f"• **On-Time %:** Night {sl_n['on_time_sum'].sum()/n_ord*100:.2f}% vs. Day {sl_d['on_time_sum'].sum()/d_ord*100:.2f}%\n"
             f"• **Refund Rate:** Night {n_ref:.2f}% vs. Day {d_ref:.2f}%"
         )
 
@@ -88,27 +83,24 @@ def _answer_data_question(query: str, df: pd.DataFrame, stores: pd.DataFrame, as
         )
 
     if any(w in q for w in ["halo", "daytime", "spillover"]):
-        day_ord = sl_d.groupby("customer_id").size()
-        eu = assignments[["customer_id", "experiment_group"]].copy()
-        eu["day_ord"] = eu["customer_id"].map(day_ord).fillna(0.0)
-        c_d = eu[eu["experiment_group"] == "control"]["day_ord"].mean()
-        t_d = eu[eu["experiment_group"] == "free_delivery"]["day_ord"].mean()
-        p_d = stats.ttest_ind(eu[eu["experiment_group"] == "free_delivery"]["day_ord"], eu[eu["experiment_group"] == "control"]["day_ord"], equal_var=False).pvalue
         return (
-            f"**Daytime Halo Check (Causal A/B Test):** Free-delivery users placed **{t_d:.3f}** daytime orders vs. **{c_d:.3f}** in control "
-            f"(diff {t_d - c_d:+.3f}, p = {p_d:.2f}) — **no statistically significant daytime spillover** from free night delivery."
+            f"**Daytime Halo Check (Causal A/B Test):** Free-delivery users placed **{halo_data['t_day']:.3f}** daytime orders vs. "
+            f"**{halo_data['c_day']:.3f}** in control (diff {halo_data['t_day'] - halo_data['c_day']:+.3f}, p = {halo_data['p_day']:.2f}) — "
+            f"**no statistically significant daytime spillover** from free night delivery."
         )
 
-    # Default Executive Summary
-    night_cm = (sl_n["margin_pre"].sum() - 16 * 56 * store_cost) / len(sl_n)
+    sl_ord = int(sl["orders"].sum())
+    n_ord = int(sl_n["orders"].sum())
+    d_ord = int(sl_d["orders"].sum())
+    night_cm = (sl_n["margin_pre"].sum() - 16 * 56 * store_cost) / n_ord
     return (
-        f"**Quick Snapshot (Since Launch):** {len(sl):,} delivered orders ({len(sl_n)/len(sl)*100:.2f}% at night). "
-        f"Night CM is **₹{night_cm:,.2f}/order** vs. Day **+₹{sl_d['margin_pre'].mean():,.2f}/order**.\n\n"
+        f"**Quick Snapshot (Since Launch):** {sl_ord:,} delivered orders ({n_ord/sl_ord*100:.2f}% at night). "
+        f"Night CM is **₹{night_cm:,.2f}/order** vs. Day **+₹{sl_d['margin_pre'].sum()/d_ord:,.2f}/order**.\n\n"
         f"Try asking about a specific city (*Bengaluru, Mumbai, Gurugram, Hyderabad*), *break-even*, *free delivery experiment*, *refunds*, *daytime halo*, or *data cleaning*."
     )
 
 
-def render_bonus_tab(df: pd.DataFrame, stores: pd.DataFrame, assignments: pd.DataFrame, t: dict, store_cost: float):
+def render_bonus_tab(agg: pd.DataFrame, stores: pd.DataFrame, exp_data: dict, halo_data: dict, t: dict, store_cost: float):
     st.subheader("🚀 Bonus Analytics Lab: Halo Effect, 4-Week Forecast & Data Q&A")
     sub1, sub2, sub3 = st.tabs(
         [
@@ -118,10 +110,8 @@ def render_bonus_tab(df: pd.DataFrame, stores: pd.DataFrame, assignments: pd.Dat
         ]
     )
 
-    sl = df[df["since_launch"]]
-    pre = df[~df["since_launch"]]
+    sl = agg[agg["since_launch"]]
     sl_n = sl[sl["is_night"]]
-    sl_d = sl[~sl["is_night"]]
 
     # --------------------------------------------------------------
     # BONUS 1: DAYTIME HALO EFFECT
@@ -134,47 +124,14 @@ def render_bonus_tab(df: pd.DataFrame, stores: pd.DataFrame, assignments: pd.Dat
             "<strong>(1) Causal A/B Check</strong> (did free night delivery lift daytime orders?) and <strong>(2) Behavioral Pre-vs-Post Check</strong> (do night buyers change their daytime habit after launch?).",
         )
 
-        # 1. Causal A/B Daytime Spillover
-        day_post_cnt = sl_d.groupby("customer_id").size()
-        day_post_mar = sl_d.groupby("customer_id")["margin_pre"].sum()
-        eu = assignments[["customer_id", "experiment_group"]].copy()
-        eu["day_orders"] = eu["customer_id"].map(day_post_cnt).fillna(0.0)
-        eu["day_margin"] = eu["customer_id"].map(day_post_mar).fillna(0.0)
-
-        c_df = eu[eu["experiment_group"] == "control"]
-        t_df = eu[eu["experiment_group"] == "free_delivery"]
-        p_day_ord = stats.ttest_ind(t_df["day_orders"], c_df["day_orders"], equal_var=False).pvalue
-
-        # 2. Pre vs Post Behavioral DiD (Night Buyers vs Day-Only Users)
-        night_buyers = set(sl_n["customer_id"].unique())
-        pre_day_cnt = pre[~pre["is_night"]].groupby("customer_id").size()
-        eu["is_night_buyer"] = eu["customer_id"].isin(night_buyers)
-        eu["pre_day"] = eu["customer_id"].map(pre_day_cnt).fillna(0.0)
-
-        nb = eu[eu["is_night_buyer"]]
-        db = eu[~eu["is_night_buyer"]]
-        did_val = (nb["day_orders"].mean() - nb["pre_day"].mean()) - (db["day_orders"].mean() - db["pre_day"].mean())
-
         h1, h2, h3, h4 = st.columns(4)
-        render_kpi(h1, "A/B Daytime Lift", f"{t_df['day_orders'].mean() - c_df['day_orders'].mean():+.3f}", f"Control {c_df['day_orders'].mean():.3f} vs Free {t_df['day_orders'].mean():.3f}", accent=t["warning"])
-        render_kpi(h2, "Causal Spillover p-value", f"{p_day_ord:.3f}", "Not significant (> 0.05)", accent=t["muted"])
-        render_kpi(h3, "Night Buyers' Daytime Orders", f"{nb['day_orders'].mean():.2f}", f"Pre-launch: {nb['pre_day'].mean():.2f} / user")
-        render_kpi(h4, "Pre-to-Post DiD Shift", f"{did_val:+.2f}", "Night buyers vs Day-only shift", accent=t["positive"] if did_val > 0.1 else t["warning"])
+        render_kpi(h1, "A/B Daytime Lift", f"{halo_data['t_day'] - halo_data['c_day']:+.3f}", f"Control {halo_data['c_day']:.3f} vs Free {halo_data['t_day']:.3f}", accent=t["warning"])
+        render_kpi(h2, "Causal Spillover p-value", f"{halo_data['p_day']:.3f}", "Not significant (> 0.05)", accent=t["muted"])
+        render_kpi(h3, "Night Buyers' Daytime Orders", f"{halo_data['nb_post']:.2f}", f"Pre-launch: {halo_data['nb_pre']:.2f} / user")
+        render_kpi(h4, "Pre-to-Post DiD Shift", f"{halo_data['did']:+.2f}", "Night buyers vs Day-only shift", accent=t["positive"] if halo_data["did"] > 0.1 else t["warning"])
 
-        did_plot_df = pd.DataFrame(
-            {
-                "User Segment": ["Night Buyers", "Night Buyers", "Day-Only Users", "Day-Only Users"],
-                "Period": ["Pre-Launch (Wks 1–8)", "Post-Launch (Wks 9–16)", "Pre-Launch (Wks 1–8)", "Post-Launch (Wks 9–16)"],
-                "Avg Daytime Orders / User": [
-                    nb["pre_day"].mean(),
-                    nb["day_orders"].mean(),
-                    db["pre_day"].mean(),
-                    db["day_orders"].mean(),
-                ],
-            }
-        )
         fig_halo = px.bar(
-            did_plot_df,
+            halo_data["plot_df"],
             x="User Segment",
             y="Avg Daytime Orders / User",
             color="Period",
@@ -192,31 +149,29 @@ def render_bonus_tab(df: pd.DataFrame, stores: pd.DataFrame, assignments: pd.Dat
         f_city = st.selectbox("Forecast Scope:", ["All 4 Cities (Combined)", "Bengaluru", "Mumbai", "Gurugram", "Hyderabad"])
 
         sub_n = sl_n if f_city.startswith("All") else sl_n[sl_n["city_clean"] == f_city]
-        wk_hist = sub_n.groupby("week").size().reset_index(name="orders").sort_values("week")
+        wk_hist = sub_n.groupby("week")["orders"].sum().reset_index().sort_values("week")
 
-        # Linear trend fit on Weeks 9–16
         x = wk_hist["week"].values.astype(float)
         y = wk_hist["orders"].values.astype(float)
-        slope, intercept, r_val, _, _ = stats.linregress(x, y)
-        resid_std = np.std(y - (slope * x + intercept), ddof=2)
+        slope, intercept = np.polyfit(x, y, 1)
+        resid_std = float(np.std(y - (slope * x + intercept), ddof=2))
 
         fut_wks = np.array([17, 18, 19, 20], dtype=float)
         fut_pred = np.maximum(0, slope * fut_wks + intercept)
         fut_low = np.maximum(0, fut_pred - 1.96 * resid_std)
         fut_high = fut_pred + 1.96 * resid_std
 
-        # Cash-Burn Comparison (All 4 cities vs Pausing Hyd + Gur)
-        avg_var_all = sl_n["margin_pre"].mean()
-        all_wk = sl_n.groupby("week").size().reset_index(name="o")
-        s_all, i_all, *_ = stats.linregress(all_wk["week"], all_wk["o"])
-        proj_4w_all = np.sum(np.maximum(0, s_all * fut_wks + i_all))
+        avg_var_all = sl_n["margin_pre"].sum() / sl_n["orders"].sum()
+        all_wk = sl_n.groupby("week")["orders"].sum().reset_index()
+        s_all, i_all = np.polyfit(all_wk["week"].astype(float), all_wk["orders"].astype(float), 1)
+        proj_4w_all = float(np.sum(np.maximum(0, s_all * fut_wks + i_all)))
         pnl_status_quo = proj_4w_all * avg_var_all - (16 * 28 * store_cost)
 
         top2 = sl_n[sl_n["city_clean"].isin(["Bengaluru", "Mumbai"])]
-        t2_wk = top2.groupby("week").size().reset_index(name="o")
-        s_t2, i_t2, *_ = stats.linregress(t2_wk["week"], t2_wk["o"])
-        proj_4w_t2 = np.sum(np.maximum(0, s_t2 * fut_wks + i_t2))
-        pnl_recommended = proj_4w_t2 * top2["margin_pre"].mean() - (8 * 28 * store_cost)
+        t2_wk = top2.groupby("week")["orders"].sum().reset_index()
+        s_t2, i_t2 = np.polyfit(t2_wk["week"].astype(float), t2_wk["orders"].astype(float), 1)
+        proj_4w_t2 = float(np.sum(np.maximum(0, s_t2 * fut_wks + i_t2)))
+        pnl_recommended = proj_4w_t2 * (top2["margin_pre"].sum() / top2["orders"].sum()) - (8 * 28 * store_cost)
         savings_4w = pnl_recommended - pnl_status_quo
 
         f1, f2, f3, f4 = st.columns(4)
@@ -255,7 +210,6 @@ def render_bonus_tab(df: pd.DataFrame, stores: pd.DataFrame, assignments: pd.Dat
                 }
             ]
 
-        # 1-Click Sample Prompt Buttons
         q_cols = st.columns(4)
         sample_qs = [
             "Which city loses the most?",
@@ -273,7 +227,7 @@ def render_bonus_tab(df: pd.DataFrame, stores: pd.DataFrame, assignments: pd.Dat
 
         if active_q:
             st.session_state.chat_history.append({"role": "user", "content": active_q})
-            ans = _answer_data_question(active_q, df, stores, assignments, store_cost)
+            ans = _answer_data_question(active_q, agg, stores, exp_data, halo_data, store_cost)
             st.session_state.chat_history.append({"role": "assistant", "content": ans})
 
         for msg in st.session_state.chat_history[-6:]:
